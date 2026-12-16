@@ -17,6 +17,8 @@ Each accepted trap is appended to /var/log/pscyber/snmptraps.log in the line for
 Anything not accepted is dropped and only counted. Standard library; v3 privacy uses `cryptography`
 (already on the box - paramiko needs it).
 """
+from __future__ import annotations   # Python 3.9 (RHEL 9) - see responder.py
+
 import hashlib
 import hmac
 import os

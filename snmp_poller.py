@@ -13,6 +13,8 @@ Secrets: never on a command line (other users on the box could read the process 
 writes a private snmp.conf (0600, in a 0700 temporary directory removed afterwards) and points the
 net-snmp tools at it with SNMPCONFPATH. They are never logged.
 """
+from __future__ import annotations   # Python 3.9 (RHEL 9) - see responder.py
+
 import json
 import os
 import re
@@ -35,6 +37,10 @@ MAX_IFACES = 512
 SYS = {"descr": ".1.3.6.1.2.1.1.1.0", "object_id": ".1.3.6.1.2.1.1.2.0", "uptime": ".1.3.6.1.2.1.1.3.0",
        "name": ".1.3.6.1.2.1.1.5.0", "location": ".1.3.6.1.2.1.1.6.0"}
 ENGINE_ID = ".1.3.6.1.6.3.10.2.1.1.0"
+# hrSystemUptime: how long the MACHINE has been up. sysUpTime above is only the SNMP agent's own uptime - on a Windows /
+# Linux server read without an agent (collector 1.12.1+), restarting snmpd made it look like a reboot (seen 2026-12-02:
+# 98 s against a machine up 15.8 days). Used when the device has it; network devices without it keep sysUpTime.
+HR_UPTIME = ".1.3.6.1.2.1.25.1.1.0"
 IF_TABLE = ".1.3.6.1.2.1.2.2.1"        # ifDescr 2, ifSpeed 5, admin 7, oper 8, inOctets 10, inDiscards 13, inErrors 14, outOctets 16, outErrors 20
 IFX_TABLE = ".1.3.6.1.2.1.31.1.1.1"    # ifName 1, HCIn 6, HCOut 10, HighSpeed 15, Alias 18
 STATUS = {"1": "up", "2": "down", "3": "testing", "5": "dormant", "6": "notPresent", "7": "lowerLayerDown"}
@@ -302,10 +308,15 @@ def poll(dev: dict) -> dict:
             eid = s.get([ENGINE_ID]).get(ENGINE_ID) if (dev.get("credential") or {}).get("version") == "3" else None
         except (RuntimeError, subprocess.TimeoutExpired):
             eid = None
+        try:
+            hr_up = _i(s.get([HR_UPTIME]).get(HR_UPTIME))
+        except (RuntimeError, subprocess.TimeoutExpired):
+            hr_up = None
+        ticks = hr_up if hr_up else (_i(sysd["uptime"]) if sysd["uptime"] else None)
         res = {"device_id": dev["id"], "ok": True, "at": time.time(),
                "sys": {"descr": sysd["descr"], "object_id": sysd["object_id"], "name": sysd["name"],
                        "location": sysd["location"], "engine_id": eid},
-               "uptime_s": (_i(sysd["uptime"]) or 0) // 100 if sysd["uptime"] else None}
+               "uptime_s": (ticks or 0) // 100 if ticks is not None else None}
         try:
             res.update(_vendor_metrics(s, sysd["object_id"] or "", dev.get("mib") or "auto"))
         except (RuntimeError, subprocess.TimeoutExpired):

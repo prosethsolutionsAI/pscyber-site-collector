@@ -26,7 +26,8 @@ tunnel**. Nothing inbound has to be opened on the customer's firewall.
 
 ## Requirements
 
-- A Linux VM or small server: **Ubuntu 22.04+ / Debian 12+** or **RHEL / Rocky / Alma 8+**,
+- A Linux VM or small server: **Ubuntu 22.04+ / Debian 12+** or **RHEL / Rocky / Alma 9**
+  (Python 3.9 or newer - version 8 ships 3.6 and is not supported),
   2 vCPU, 2 GB RAM, 20 GB disk is plenty for most sites.
 - Outbound from the collector: **HTTPS to the SOC platform**, and **TCP 51514 and 51515
   to the SOC gateway** (PSCyber gives you both addresses).
@@ -204,6 +205,10 @@ Then ask PSCyber to revoke the collector in the SOC platform.
 | `responder.py` | Checks the site's hosts and runs the SOC's commands and approved playbooks on them (SSH / WinRM / Ansible) |
 | `snmp_poller.py` | SNMP polling of the network devices set up in the SOC platform (CPU, memory, interfaces) |
 | `snmp_traps.py` | SNMP trap receiver on UDP 162 (v1 / v2c / informs / v3) |
+| `tunnel.py` | Python TLS tunnel - used only where stunnel cannot verify the SOC gateway (set by the repair check, 1.10.3+) |
 | `synthetic.py` | Synthetic tests: ping, web, DNS, TCP port, path hop by hop (1.4.0+); database queries (1.7.0+) |
+| `cloudflare.sh` / `cloudflare.py` | Optional: pull the customer's Cloudflare security events (WAF, rate limiting, L7 DDoS, bots) every minute - asks for a READ-ONLY API token, tests first (1.11.0+) |
+| `winlogs.sh` / `winlogs.py` | Optional: Windows servers WITHOUT an agent - the collector reads their event logs over WinRM every minute (wevtutil, no PowerShell) and hands them to its agent as genuine Windows events, so Wazuh's Windows rules apply; asks for the account's password, tests first (1.12.0+) |
+| `logguard.py` | Log guard (1.13.0+): keeps room on the disk by removing only this box's own already-sent log copies (oldest first, never a live file) plus a reserve it gives up the moment the disk runs low; notes where every log file stood when the Wazuh agent stops, loses the SOC or fills its queue, and writes the lines it dropped back for it to send again. rsyslog holds lines in memory while the disk is full instead of dropping them |
 | `o365.sh` | Optional: fetch the customer's Microsoft 365 audit logs (asks for the secret, tests first) |
 | `VERSION` | Collector version |

@@ -14,6 +14,10 @@ Runs as a long-lived service, polling every few seconds. Standard library, plus
 paramiko for SSH, pywinrm for WinRM, and (1.2.0+) ansible-core + sshpass so this box
 is the site's Ansible control node for approved playbooks (installed by update.sh).
 """
+# Python 3.9 (RHEL 9 / Rocky / Alma) evaluates `str | None` at import without this - the responder
+# then dies before it starts. Every collector module carries it; test_collector_py39.py checks.
+from __future__ import annotations
+
 import json
 import os
 import ssl
@@ -378,11 +382,59 @@ def _ansible_run(job: dict, progress=None) -> dict:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+AI_TIMEOUT = 900   # seconds: a CPU model on a busy box can take minutes for one case
+
+
+def _ai_url(params: dict, path: str) -> str:
+    """The customer's AI server on THIS site's network (llama.cpp's server, OpenAI-compatible). Only an
+    address and port arrive from the platform; the scheme and the paths are fixed here."""
+    addr = str(params.get("address") or "").strip()
+    port = int(params.get("port") or 8090)
+    if not addr or any(ch in addr for ch in "/?#@ "):
+        raise ValueError("no usable AI server address")
+    host = f"[{addr}]" if ":" in addr else addr
+    return f"http://{host}:{port}{path}"
+
+
+def _ai_job(job: dict) -> dict:
+    """1.15.0+: the On-prem Agent. ai_probe = does the customer's AI server answer, which model; ai_infer =
+    one case (already masked by the platform) in, the model's answer out. Plain HTTP on the customer's LAN,
+    from this box only - the platform never connects in."""
+    params = job.get("params") or {}
+    t0 = monotonic()
+    try:
+        if job.get("action") == "ai_probe":
+            with urllib.request.urlopen(_ai_url(params, "/v1/models"), timeout=20) as r:  # NOSONAR - customer LAN
+                models = json.load(r).get("data") or []
+            name = (models[0].get("id") if models else "") or ""
+            return {"status": "done", "result": {"model": os.path.basename(name)[:120], "seconds": round(monotonic() - t0, 2)},
+                    "output": f"AI server answered: {name or 'a model'}"}
+        req_body = {"messages": params.get("messages") or [], "temperature": 0,
+                    "max_tokens": int(params.get("max_tokens") or 700)}
+        if params.get("response_format") == {"type": "json_object"}:  # 1.16.0: the answer IS one JSON object
+            req_body["response_format"] = {"type": "json_object"}
+        body = json.dumps(req_body).encode()
+        req = urllib.request.Request(_ai_url(params, "/v1/chat/completions"), body, {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=AI_TIMEOUT) as r:  # NOSONAR - customer LAN
+            d = json.load(r)
+        content = ((d.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        usage = d.get("usage") or {}
+        return {"status": "done", "output": content[-20000:],
+                "result": {"content": content[:20000], "seconds": round(monotonic() - t0, 1), "model": d.get("model") or "",
+                           "prompt_tokens": usage.get("prompt_tokens"), "completion_tokens": usage.get("completion_tokens")}}
+    except (OSError, ValueError, urllib.error.URLError) as e:
+        why = getattr(e, "reason", None) or e
+        return {"status": "failed", "result": {"error": f"AI server not reachable from the collector: {why}"[:300],
+                                               "seconds": round(monotonic() - t0, 1)}, "output": ""}
+
+
 def run_job(job: dict, progress=None) -> dict:
     """Dispatch one claimed job to its executor. Returns {status, result, output}.
     progress(output_so_far) -> True means Stop was pressed (SSH commands and playbooks;
     a WinRM command returns its output at the end)."""
     action = job.get("action")
+    if job.get("connector") == "onprem_ai" and action in ("ai_infer", "ai_probe"):
+        return _ai_job(job)
     if action == "ansible":
         return _ansible_run(job, progress)
     target = job.get("target") or {}

@@ -59,7 +59,10 @@ if command -v apt-get >/dev/null; then
 elif command -v dnf >/dev/null || command -v yum >/dev/null; then
   PKG=rpm; PM=$(command -v dnf || command -v yum)
   say "installing packages ($PM)"
-  "$PM" install -y -q curl openssl python3 rsyslog stunnel net-snmp net-snmp-utils </dev/null >/dev/null || die "package install failed"
+  # chkconfig: the wazuh-agent package also ships a SysV init script, so on RHEL `systemctl enable
+  # wazuh-agent` calls systemd-sysv-install - which chkconfig provides. Without it the enable FAILS
+  # ("systemd-sysv-install: No such file"), and the agent never starts at boot (found on RHEL 9, 2026-11-30).
+  "$PM" install -y -q curl openssl python3 rsyslog stunnel net-snmp net-snmp-utils chkconfig </dev/null >/dev/null || die "package install failed"
 else
   die "unsupported OS ($PRETTY_NAME) - Debian/Ubuntu or RHEL/Rocky/Alma needed"
 fi
@@ -176,13 +179,13 @@ module(load="imtcp")
 template(name="PscyberLine" type="string" string="%timereported:::date-rfc3164% %fromhost-ip% %syslogtag%%msg:::sp-if-no-1st-sp%%msg:::drop-last-lf%\n")
 template(name="PscyberFile" type="string" string="/var/log/pscyber/syslog/%fromhost-ip%.log")
 ruleset(name="pscyber_remote") {
-  action(type="omfile" dynaFile="PscyberFile" template="PscyberLine" fileCreateMode="0640")
+  action(type="omfile" dynaFile="PscyberFile" template="PscyberLine" fileCreateMode="0640" action.resumeRetryCount="-1" action.resumeInterval="10" queue.type="LinkedList" queue.size="100000")
   stop
 }
 input(type="imudp" port="514" ruleset="pscyber_remote")
 input(type="imtcp" port="514" ruleset="pscyber_remote")
 # SNMP traps arrive from snmptrapd on facility local5
-local5.* action(type="omfile" file="/var/log/pscyber/snmptraps.log" template="RSYSLOG_TraditionalFileFormat" fileCreateMode="0640")
+local5.* action(type="omfile" file="/var/log/pscyber/snmptraps.log" template="RSYSLOG_TraditionalFileFormat" fileCreateMode="0640" action.resumeRetryCount="-1" action.resumeInterval="10" queue.type="LinkedList" queue.size="20000")
 & stop
 EOF
 mkdir -p /etc/snmp
@@ -259,6 +262,13 @@ systemctl restart pscyber-tunnel || die "tunnel failed to start (journalctl -u p
 systemctl restart rsyslog || die "rsyslog failed (journalctl -u rsyslog)"
 systemctl enable snmptrapd >/dev/null 2>&1; systemctl restart snmptrapd || warn "snmptrapd did not start"
 systemctl enable wazuh-agent >/dev/null 2>&1; systemctl restart wazuh-agent || die "wazuh-agent failed to start"
+# The exit code of restart is not proof: a RHEL collector (2026-11-30) finished this installer with the agent
+# DISABLED and never started - logs never left the site while the platform showed the agent "pending".
+sleep 5
+systemctl is-enabled --quiet wazuh-agent || systemctl enable wazuh-agent >/dev/null 2>&1 \
+  || warn "could not enable wazuh-agent at boot (systemctl enable wazuh-agent)"
+systemctl is-active --quiet wazuh-agent || { tail -n 20 /var/ossec/logs/ossec.log >&2 2>/dev/null
+  die "the Wazuh agent stopped right after starting - its log is above (/var/ossec/logs/ossec.log)"; }
 # ------------------------------------------------------------------ software (heartbeat, responder, CLI)
 # The same update.sh the Update button runs later, so install and update cannot drift apart.
 sleep 15

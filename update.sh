@@ -4,8 +4,9 @@
 # Refreshes the collector's own software from the platform it is enrolled with:
 # the heartbeat, the responder (site worker), the pscyber-collector command and
 # the self-update helper. It never touches the enrolment, the certificates or the
-# tunnel; the Wazuh agent only ONCE (1.2.3: reading the cloud-feed files), so it is
-# safe to run at any time, as often as you like.
+# tunnel. The Wazuh agent's configuration only ONCE (1.2.3: reading the cloud-feed files);
+# from 1.10.0 it also makes sure the agent starts at boot and is running - a running agent is
+# never restarted. Safe to run at any time, as often as you like.
 #
 # A collector older than 1.1.1 has to be updated by hand ONCE:
 #   curl -sk https://<platform>/collector/update.sh -o update.sh && sudo bash update.sh
@@ -51,13 +52,14 @@ fetch() { "${CURL[@]}" "$1" -o "$2" || curl -sf --max-time 60 "$1" -o "$2"; }
 say "fetching the collector software from $PLATFORM"
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
-for f in heartbeat.py responder.py snmp_poller.py snmp_traps.py synthetic.py VERSION; do
+for f in heartbeat.py responder.py snmp_poller.py snmp_traps.py synthetic.py tunnel.py cloudflare.py winlogs.py logguard.py lockdown.sh VERSION; do
   fetch "$PLATFORM/collector/files/$f" "$STAGE/$f" \
     || die "cannot fetch $f (platform unreachable, or its certificate matches neither the one pinned at install nor a trusted CA)"
   [ -s "$STAGE/$f" ] || die "$f came back empty - nothing changed"
 done
-python3 -m py_compile "$STAGE/heartbeat.py" "$STAGE/responder.py" "$STAGE/snmp_poller.py" "$STAGE/snmp_traps.py" "$STAGE/synthetic.py" 2>/dev/null \
+python3 -m py_compile "$STAGE/heartbeat.py" "$STAGE/responder.py" "$STAGE/snmp_poller.py" "$STAGE/snmp_traps.py" "$STAGE/synthetic.py" "$STAGE/tunnel.py" "$STAGE/cloudflare.py" "$STAGE/winlogs.py" "$STAGE/logguard.py" 2>/dev/null \
   || die "the downloaded code does not compile - nothing changed"
+bash -n "$STAGE/lockdown.sh" 2>/dev/null || die "the downloaded lockdown helper does not parse - nothing changed"
 NEW=$(tr -d '[:space:]' < "$STAGE/VERSION")
 OLD=$(tr -d '[:space:]' < "$OPT/VERSION" 2>/dev/null || true)
 ok "fetched ${NEW} (this box had ${OLD:-nothing})"
@@ -102,11 +104,18 @@ if [ ${#need[@]} -gt 0 ]; then
     pkg_install 300 "${pkgs[@]}"
   else
     PM=$(command -v dnf || command -v yum)
-    [[ " ${need[*]} " == *" paramiko "* ]] && "$PM" -y -q install python3-paramiko </dev/null >/dev/null 2>&1
+    command -v pip3 >/dev/null || timeout -k 10 300 "$PM" -y -q install python3-pip </dev/null >/dev/null 2>&1
+    if [[ " ${need[*]} " == *" paramiko "* ]]; then
+      # RHEL 9 ships no python3-paramiko (only EPEL does) - seen on PSB-MDR-JACCS, 2026-11-30. Try the
+      # distribution first, then a released, pinned paramiko as prebuilt wheels (proven on RHEL 9.7 /
+      # Python 3.9: paramiko, cryptography, bcrypt, pynacl all resolve as manylinux wheels).
+      timeout -k 10 300 "$PM" -y -q install python3-paramiko </dev/null >/dev/null 2>&1
+      python3 -c 'import paramiko' 2>/dev/null \
+        || timeout -k 10 300 pip3 install -q --only-binary :all: "paramiko==3.5.1" </dev/null >/dev/null 2>&1
+    fi
     if [[ " ${need[*]} " == *" winrm "* ]]; then
-      "$PM" -y -q install python3-pip </dev/null >/dev/null 2>&1
       # a released, pinned pywinrm as a prebuilt wheel - no setup script runs as root
-      pip3 install -q --only-binary :all: "pywinrm==0.5.0" </dev/null >/dev/null 2>&1
+      timeout -k 10 300 pip3 install -q --only-binary :all: "pywinrm==0.5.0" </dev/null >/dev/null 2>&1
     fi
   fi
   python3 -c 'import paramiko' 2>/dev/null || warn "paramiko is missing - SSH hosts (Linux, network devices) cannot be reached"
@@ -147,9 +156,12 @@ touch /var/log/pscyber/snmptraps.log 2>/dev/null && chmod 640 /var/log/pscyber/s
 # has already shipped every line to the SOC. They were never rotated: a busy FortiGate wrote 3 GB a
 # day into one file (142 GB found). Daily or at 1 GB, three kept, compressed. rsyslog reopens its
 # files on HUP; the Wazuh agent follows a rotated file by itself.
-cat > /etc/logrotate.d/pscyber-collector <<'EOF'
+# `su` names who owns the files: Ubuntu/Debian's rsyslog runs as `syslog`; RHEL has no such user (its
+# rsyslog runs as root), and `su syslog syslog` there makes logrotate reject the whole rule.
+if id syslog >/dev/null 2>&1; then ROT_SU="syslog syslog"; else ROT_SU="root root"; fi
+sed "s|@ROT_SU@|$ROT_SU|" > /etc/logrotate.d/pscyber-collector <<'EOF'
 /var/log/pscyber/syslog/*.log /var/log/pscyber/snmptraps.log {
-    su syslog syslog
+    su @ROT_SU@
     daily
     maxsize 1G
     rotate 3
@@ -182,6 +194,24 @@ done
 [ "$moved" = 1 ] && systemctl kill -s HUP rsyslog.service >/dev/null 2>&1
 logrotate --debug /etc/logrotate.d/pscyber-collector >/dev/null 2>&1 || warn "logrotate rejected the collector's rotation rule (logrotate --debug /etc/logrotate.d/pscyber-collector)"
 
+# ------------------------------------------------------------------ a full disk loses nothing (1.13.0+)
+# rsyslog used to DISCARD a line it could not write - a full disk dropped every device's logs from that moment.
+# Now a failed write is retried for ever and the lines wait in memory (up to 100,000) while the log guard
+# (logguard.py) makes room. Changed once, checked with rsyslogd -N1 first, put back if rsyslog refuses it.
+RSYS=/etc/rsyslog.d/30-pscyber-collector.conf
+if [ -f "$RSYS" ] && ! grep -q 'resumeRetryCount' "$RSYS"; then
+  cp -p "$RSYS" "$RSYS.pscyber-bak"
+  sed -i -e 's|template="PscyberLine" fileCreateMode="0640")|template="PscyberLine" fileCreateMode="0640" action.resumeRetryCount="-1" action.resumeInterval="10" queue.type="LinkedList" queue.size="100000")|' \
+         -e 's|template="RSYSLOG_TraditionalFileFormat" fileCreateMode="0640")|template="RSYSLOG_TraditionalFileFormat" fileCreateMode="0640" action.resumeRetryCount="-1" action.resumeInterval="10" queue.type="LinkedList" queue.size="20000")|' "$RSYS"
+  if grep -q 'resumeRetryCount' "$RSYS" && rsyslogd -N1 >/dev/null 2>&1 && systemctl restart rsyslog && sleep 2 && systemctl is-active --quiet rsyslog; then
+    ok "rsyslog now holds device logs in memory while the disk is full, instead of dropping them"
+    rm -f "$RSYS.pscyber-bak"
+  else
+    warn "rsyslog did not accept the hold-while-full setting - its previous configuration is back"
+    cp -p "$RSYS.pscyber-bak" "$RSYS"; systemctl restart rsyslog
+  fi
+fi
+
 # ------------------------------------------------------------------ cloud feeds (1.2.3+)
 # FortiEDR events arrive from the platform (the responder writes them); the Wazuh agent reads them
 # as JSON, labelled as this customer. Added ONCE - the only time an update touches the agent - and
@@ -213,9 +243,19 @@ fi
 
 # ------------------------------------------------------------------ software
 mkdir -p "$OPT" /var/log/pscyber
-for f in heartbeat.py responder.py snmp_poller.py snmp_traps.py synthetic.py VERSION; do
+for f in heartbeat.py responder.py snmp_poller.py snmp_traps.py synthetic.py tunnel.py cloudflare.py winlogs.py logguard.py lockdown.sh VERSION; do
   install -m 644 "$STAGE/$f" "$OPT/$f.new" && mv -f "$OPT/$f.new" "$OPT/$f" || die "could not install $f"
 done
+
+# Login lockdown (1.8.0+): closes every interactive login on THIS box when an administrator
+# switches it on in the platform - the heartbeat (root) runs it with on | off | status only.
+# Installed with the product named; OFF until the platform says otherwise.
+sed -e 's|@PRODUCT@|PSCyber SOC Agentic AI|g' -e 's|@NAME@|pscyber-collector|g' \
+    -e "s|@CONTACT_FILE@|$ETC/lockdown-contact|g" "$STAGE/lockdown.sh" > /usr/local/sbin/pscyber-collector-lockdown.new \
+  && chmod 755 /usr/local/sbin/pscyber-collector-lockdown.new \
+  && mv -f /usr/local/sbin/pscyber-collector-lockdown.new /usr/local/sbin/pscyber-collector-lockdown \
+  && ok "login lockdown helper installed (off until the platform turns it on)" \
+  || warn "could not install the login lockdown helper"
 
 # The self-update helper: what the Update button runs. Root-owned, takes no
 # arguments, and fetches update.sh itself - pinned - so nothing can be passed in.
@@ -268,14 +308,40 @@ RestartSec=10
 WantedBy=multi-user.target
 EOF
 
+# The log guard (1.13.0+): keeps the disk from filling with our own already-sent files, and sends again what
+# the agent dropped while it was stopped, cut off or over its rate. Restarted on every update to load its code;
+# what it was waiting to send is in /var/lib/pscyber-collector and survives the restart.
+cat > /etc/systemd/system/pscyber-logguard.service <<'EOF'
+[Unit]
+Description=PSCyber collector log guard (disk room, and logs the agent dropped sent again)
+After=wazuh-agent.service rsyslog.service
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/pscyber-collector/logguard.py
+Restart=always
+RestartSec=10
+Nice=5
+[Install]
+WantedBy=multi-user.target
+EOF
+
 cat > /usr/local/bin/pscyber-collector <<'EOF'
 #!/usr/bin/env bash
 # PSCyber collector: status | update | site-agent-command | uninstall
 case "${1:-status}" in
   status)
     echo "version                  $(cat /opt/pscyber-collector/VERSION 2>/dev/null)"
-    for s in pscyber-tunnel wazuh-agent rsyslog pscyber-heartbeat.timer pscyber-responder; do
+    for s in pscyber-tunnel wazuh-agent rsyslog pscyber-heartbeat.timer pscyber-responder pscyber-logguard; do
       printf '%-24s %s\n' "$s" "$(systemctl is-active "$s")"; done
+    python3 - <<'PY' 2>/dev/null
+import json
+r = json.load(open("/etc/pscyber-collector/logguard.json")); d = r.get("disk") or {}; t = r.get("totals") or {}
+if d.get("total_bytes"): print(f"disk free                {d['free_bytes'] / 2**30:.1f} of {d['total_bytes'] / 2**30:.1f} GB (our logs {d.get('ours_bytes', 0) / 2**30:.1f} GB)")
+if r.get("gap"): print("log gap                  OPEN - the agent " + ("is dropping events" if r["gap"]["dropping"] else "may start dropping") + "; the lines will be sent again")
+p = r.get("pending") or {}
+if p.get("files"): print(f"waiting to send again    {p['bytes'] / 2**20:.1f} MB in {p['files']} file(s)")
+print(f"sent again so far        {t.get('replayed_lines', 0)} lines in {t.get('gaps', 0)} gap(s)" + (f"; {t.get('lost_bytes')} bytes could not be ({t.get('lost_why')})" if t.get("lost_bytes") else ""))
+PY
     grep -h "^status=" /var/ossec/var/run/wazuh-agentd.state 2>/dev/null | sed 's/^/wazuh agent /'
     echo "syslog sources: $(ls /var/log/pscyber/syslog 2>/dev/null | wc -l)"
     if ss -ltn 2>/dev/null | grep -q ':1520 '; then echo "device health relay      listening on 1520/tcp"; else echo "device health relay      not listening"; fi
@@ -305,9 +371,10 @@ case "${1:-status}" in
     echo "Add --no-health / -NoHealth to install the agent only."
     ;;
   uninstall)
-    systemctl disable --now pscyber-tunnel pscyber-heartbeat.timer pscyber-responder 2>/dev/null
+    systemctl disable --now pscyber-tunnel pscyber-heartbeat.timer pscyber-responder pscyber-logguard 2>/dev/null
     systemctl stop wazuh-agent 2>/dev/null
-    rm -f /etc/systemd/system/pscyber-tunnel.service /etc/systemd/system/pscyber-heartbeat.{service,timer} /etc/systemd/system/pscyber-responder.service
+    rm -f /etc/systemd/system/pscyber-tunnel.service /etc/systemd/system/pscyber-heartbeat.{service,timer} /etc/systemd/system/pscyber-responder.service /etc/systemd/system/pscyber-logguard.service
+    rm -rf /var/lib/pscyber-collector
     rm -rf /etc/systemd/system/snmptrapd.service.d/pscyber.conf /etc/rsyslog.d/30-pscyber-collector.conf
     systemctl unmask snmptrapd.socket snmptrapd.service >/dev/null 2>&1   # 1.3.1+ masked it to take UDP 162
     systemctl daemon-reload; systemctl restart rsyslog 2>/dev/null; systemctl restart snmptrapd 2>/dev/null
@@ -315,6 +382,10 @@ case "${1:-status}" in
     rm -rf /var/ossec /etc/pscyber-collector /opt/pscyber-collector /var/log/pscyber /usr/local/bin/pscyber-collector /usr/local/sbin/pscyber-collector-update
     if command -v ufw >/dev/null; then
       for r in 514/udp 514/tcp 162/udp 1514/tcp 1515/tcp 1520/tcp; do ufw delete allow "$r" >/dev/null 2>&1; done
+    fi
+    if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+      for r in 514/udp 514/tcp 162/udp 1514/tcp 1515/tcp 1520/tcp; do firewall-cmd -q --permanent --remove-port="$r" >/dev/null 2>&1; done
+      firewall-cmd -q --reload >/dev/null 2>&1
     fi
     echo "PSCyber collector removed. Ask the SOC to revoke it in the platform (Collectors page)."
     ;;
@@ -327,11 +398,65 @@ chmod 755 /usr/local/bin/pscyber-collector
 if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
   ufw allow 1520/tcp comment "PSCyber collector device health" >/dev/null 2>&1 || true
 fi
+# RHEL / Rocky / Alma use firewalld, not ufw: without this a RHEL collector takes nothing in from the
+# site - syslog 514, traps 162, the site agents' 1514/1515 and device health 1520 are all dropped.
+if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+  for r in 514/udp 514/tcp 162/udp 1514/tcp 1515/tcp 1520/tcp; do
+    firewall-cmd -q --permanent --add-port="$r" >/dev/null 2>&1 || true
+  done
+  firewall-cmd -q --reload >/dev/null 2>&1 \
+    && ok "firewalld: opened 514/udp+tcp, 162/udp, 1514-1515/tcp, 1520/tcp for the site's devices and agents" \
+    || warn "firewalld did not reload - open 514/udp, 514/tcp, 162/udp, 1514/tcp, 1515/tcp, 1520/tcp by hand"
+fi
 
 systemctl daemon-reload
 systemctl enable --now pscyber-heartbeat.timer >/dev/null 2>&1 || warn "heartbeat timer did not start (journalctl -u pscyber-heartbeat)"
 systemctl enable pscyber-responder >/dev/null 2>&1
 systemctl restart pscyber-responder || warn "responder did not start (journalctl -u pscyber-responder)"
+systemctl enable pscyber-logguard >/dev/null 2>&1
+systemctl restart pscyber-logguard || warn "log guard did not start (journalctl -u pscyber-logguard)"
+
+# The Wazuh agent IS the collector's log path (1.10.0+). An update never used to look at it, so an agent
+# left disabled - a Red Hat box whose agent was never enabled, then rebooted - stayed down however many
+# times Update was pressed, and the card kept saying "down: wazuh-agent". Enable it, start it if it is
+# not running (a running agent is left alone), and say why when it will not stay up.
+#
+# WHY the enable can fail: the wazuh-agent package ALSO ships a SysV init script, so on Red Hat
+# `systemctl enable` hands off to systemd-sysv-install, which the chkconfig package provides. A minimal
+# RHEL 9 has no chkconfig, the enable fails ("systemd-sysv-install: No such file or directory") - which
+# is how that box's agent came to be disabled in the first place. So: install chkconfig if it is the
+# missing piece, else make the one link `systemctl enable` would have made. And start the agent as its
+# OWN step - `enable --now` skips the start when the enable fails.
+agent_wanted() { [ -e /etc/systemd/system/multi-user.target.wants/wazuh-agent.service ]; }
+enable_agent() {
+  systemctl enable wazuh-agent >/dev/null 2>&1 && return 0
+  if [ ! -x /usr/lib/systemd/systemd-sysv-install ] && { command -v dnf || command -v yum; } >/dev/null; then
+    pkg_install 120 chkconfig && systemctl enable wazuh-agent >/dev/null 2>&1 && return 0
+  fi
+  local unit; unit=$(systemctl show -p FragmentPath --value wazuh-agent 2>/dev/null)
+  [ -n "$unit" ] && [ -f "$unit" ] || return 1
+  mkdir -p /etc/systemd/system/multi-user.target.wants \
+    && ln -sf "$unit" /etc/systemd/system/multi-user.target.wants/wazuh-agent.service \
+    && systemctl daemon-reload
+}
+if systemctl list-unit-files wazuh-agent.service --no-legend 2>/dev/null | grep -q wazuh-agent; then
+  if ! agent_wanted && ! systemctl is-enabled --quiet wazuh-agent 2>/dev/null; then
+    if enable_agent; then ok "Wazuh agent now starts at boot"; else warn "could not set the Wazuh agent to start at boot"; fi
+  fi
+  if ! systemctl is-active --quiet wazuh-agent; then
+    say "starting the Wazuh agent (it was not running)"
+    systemctl start wazuh-agent >/dev/null 2>&1; sleep 5
+    if systemctl is-active --quiet wazuh-agent; then
+      ok "Wazuh agent running"
+    else
+      warn "the Wazuh agent will not start - its log says:"
+      tail -n 15 /var/ossec/logs/ossec.log 2>/dev/null | sed 's/^/     /'
+      journalctl -u wazuh-agent -n 10 --no-pager 2>/dev/null | sed 's/^/     /'
+    fi
+  fi
+else
+  warn "no Wazuh agent installed on this collector - logs cannot reach the SOC; re-run the installer"
+fi
 
 # Report the new version straight away, so the platform stops showing the update as pending.
 python3 "$OPT/heartbeat.py" >/dev/null 2>&1 || warn "heartbeat failed - the platform will show the new version at the next successful one"
