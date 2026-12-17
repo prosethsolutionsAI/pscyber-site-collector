@@ -258,10 +258,20 @@ class RpcServer:
                                "is the account in 'Event Log Readers'?") from None
 
     def _next(self, handle, n: int) -> list[str]:
-        """Up to n records of an open query, as XML."""
+        """Up to n records of an open query, as XML.
+
+        ONE EvtRpcQueryNext request, sent here - NOT impacket's hEvtRpcQueryNext: that helper (0.13.0 and 0.13.1)
+        calls dce.request() once before its loop and again inside it and returns only the second answer, so every
+        other batch was thrown away - half of all events lost, and nothing at all when fewer than n were waiting
+        (found live 2026-12-17 on a Server 2019: ask 3 after record 260 -> 264, 265, 266; the next ask -> 270...)."""
         import binxml
+        req = self.even6.EvtRpcQueryNext()
+        req["LogQuery"] = handle
+        req["NumRequestedRecords"] = n
+        req["TimeOutEnd"] = 5000
+        req["Flags"] = 0
         try:
-            r = self.even6.hEvtRpcQueryNext(self.dce, handle, n, 5000)
+            r = self.dce.request(req)
         except Exception as e:  # noqa: BLE001
             if self._code(e) in self.NO_MORE:
                 return []
@@ -295,6 +305,7 @@ class RpcServer:
         return int(m.group(1)) if m else 0
 
     def after(self, ch: str, record: int, limit: int) -> list[tuple[int, str, str]]:
+        """Every record after `record` (none yet: the last FIRST_MS), oldest first, at most `limit`."""
         q = f"*[System[EventRecordID>{record}]]" if record else f"*[System[TimeCreated[timediff(@SystemTime) <= {FIRST_MS}]]]"
         h = self._query(ch, q, newest_first=False)
         if h is None:
