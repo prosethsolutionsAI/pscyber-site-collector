@@ -1,17 +1,22 @@
 #!/usr/bin/env bash
 # PSCyber Site Collector - Windows event logs WITHOUT an agent on the Windows server (collector 1.12.0+).
 #
-# The collector logs in to the Windows server over WinRM every minute and reads its new event-log records
-# (Security, System, PowerShell, Defender, Sysmon if installed, Task Scheduler). Nothing is installed on the
-# server. The events reach the SOC as genuine Windows events, so Wazuh's Windows rules apply as with an agent.
+# Every minute the collector reads the Windows server's new event-log records (Security, System, PowerShell,
+# Defender, Sysmon if installed, Task Scheduler). Nothing is installed on the server. The events reach the SOC as
+# genuine Windows events, so Wazuh's Windows rules apply as with an agent. Two ways to read them:
 #
-#   sudo PSCYBER_WIN_HOST=192.168.10.20 PSCYBER_WIN_USER='CORP\svc-pscyber' bash winlogs.sh    # add / update a server
+#   PSCYBER_WIN_METHOD=rpc   READ-ONLY, no WinRM (1.17.0+, recommended): the Event Log service's own remote protocol
+#                            (what Event Viewer uses), as an account ONLY in "Event Log Readers". Windows refuses that
+#                            account everything but reading logs. Server firewall: the built-in rule group
+#                            "Remote Event Log Management", allowed FROM THE COLLECTOR only (TCP 135 + the RPC port).
+#   PSCYBER_WIN_METHOD=winrm (the default, as before): WinRM + wevtutil, as an account in "Event Log Readers" AND
+#                            "Remote Management Users" (a WinRM login is a remote shell). TCP 5985 from the collector.
+#
+#   sudo PSCYBER_WIN_METHOD=rpc PSCYBER_WIN_HOST=192.168.10.20 PSCYBER_WIN_USER='CORP\svc-pscyber' bash winlogs.sh
 #   sudo PSCYBER_WIN_HOST=192.168.10.20 PSCYBER_WIN_REMOVE=1 bash winlogs.sh                    # stop pulling it
 #   sudo PSCYBER_WIN_LIST=1 bash winlogs.sh                                                      # what is set up
-#   optional: PSCYBER_WIN_PORT=5986 (HTTPS)   PSCYBER_WIN_CHANNELS='Security,System'
+#   optional: PSCYBER_WIN_PORT=5986 (WinRM over HTTPS)   PSCYBER_WIN_CHANNELS='Security,System'
 #
-# On the Windows server: WinRM on (Enable-PSRemoting -Force), TCP 5985 open FROM THE COLLECTOR, and an account in
-# the local groups "Event Log Readers" and "Remote Management Users" (or a domain account added to them by GPO).
 # The password is ASKED for (typing hidden) and kept only on this collector (root, 0600) - never on a command line.
 # Everything is tested against the server BEFORE anything on this box changes.
 set -uo pipefail
@@ -19,6 +24,7 @@ set -uo pipefail
 HOST="${PSCYBER_WIN_HOST:-}"
 USER_NAME="${PSCYBER_WIN_USER:-}"
 PORT="${PSCYBER_WIN_PORT:-5985}"
+METHOD="${PSCYBER_WIN_METHOD:-winrm}"
 CHANNELS="${PSCYBER_WIN_CHANNELS:-}"
 REMOVE="${PSCYBER_WIN_REMOVE:-0}"
 LIST="${PSCYBER_WIN_LIST:-0}"
@@ -34,7 +40,6 @@ die()  { printf '\n\033[31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || die "run as root: sudo bash winlogs.sh"
 [ -d "$ETC" ] || die "this is not a PSCyber site collector ($ETC missing) - run it on the customer's collector"
 [ -f "$OPT/winlogs.py" ] || die "$OPT/winlogs.py is missing - update the collector first (Site collectors -> Update), then run this again"
-python3 -c 'import winrm' 2>/dev/null || die "pywinrm is missing - update the collector first (Site collectors -> Update)"
 
 stop_timer_if_empty() {
   if ! ls "$DIR"/*.json >/dev/null 2>&1; then
@@ -57,7 +62,8 @@ except (OSError, ValueError): st = {}
 for n in sorted(os.listdir(d)):
     if n.endswith(".json"):
         c = json.load(open(os.path.join(d, n))); s = st.get(c["host"], {})
-        print(f"    {c['host']:<22} user {c['user']:<28} last ok {s.get('last_ok', '-'):<22} sent {s.get('sent', 0)}"
+        m = "read-only" if c.get("method") == "rpc" else "WinRM"
+        print(f"    {c['host']:<22} {m:<9} user {c['user']:<28} last ok {s.get('last_ok', '-'):<22} sent {s.get('sent', 0)}"
               + (f"\n        problem: {s['last_problem']}" if s.get("last_problem") else ""))
 PY
   exit 0
@@ -67,6 +73,7 @@ fi
 [ -n "$HOST" ] || die "say which server: PSCYBER_WIN_HOST=<its IP address or DNS name>"
 [[ "$HOST" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,250}[A-Za-z0-9])?$ ]] || die "'$HOST' is not an IP address or a host name"
 [[ "$PORT" =~ ^(5985|5986)$ ]] || die "PSCYBER_WIN_PORT must be 5985 (HTTP) or 5986 (HTTPS)"
+[[ "$METHOD" =~ ^(rpc|winrm)$ ]] || die "PSCYBER_WIN_METHOD must be rpc (read-only, no WinRM) or winrm"
 
 # ------------------------------------------------------------------ remove
 if [ "$REMOVE" = 1 ]; then
@@ -87,10 +94,43 @@ fi
 [ -n "$USER_NAME" ] || die "say which account: PSCYBER_WIN_USER='DOMAIN\\user' (or 'user' for a local account)"
 [[ "$USER_NAME" =~ ^[A-Za-z0-9._@\\\ -]{1,104}$ ]] || die "'$USER_NAME' is not an account name"
 
-# ------------------------------------------------------------------ test before changing anything
-say "checking this collector can reach $HOST on WinRM (TCP $PORT)"
-timeout 5 bash -c "</dev/tcp/$HOST/$PORT" 2>/dev/null && ok "$HOST:$PORT answers" \
-  || die "cannot reach $HOST on TCP $PORT - on the server run 'Enable-PSRemoting -Force' and allow TCP $PORT FROM THIS COLLECTOR in its firewall"
+# ------------------------------------------------------------------ the library each method needs
+rpc_lib() {
+  python3 - <<'PY' >/dev/null 2>&1
+import glob, sys
+sys.path += glob.glob("/opt/pscyber-collector/rpc-venv/lib/python3*/site-packages")
+from impacket.dcerpc.v5 import even6  # noqa: F401
+PY
+}
+if [ "$METHOD" = rpc ]; then
+  # impacket speaks the Event Log service's RPC protocol. Installed only here, only for this method: the distribution's
+  # package where there is one, else the pinned prebuilt release in its own folder (nothing else on the box changes).
+  if ! rpc_lib; then
+    say "installing the RPC library for the read-only method (impacket - this is the only change made before the test)"
+    if command -v apt-get >/dev/null 2>&1; then
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-impacket </dev/null >/dev/null 2>&1 || true
+    fi
+    if ! rpc_lib; then
+      python3 -m venv /opt/pscyber-collector/rpc-venv >/dev/null 2>&1 \
+        && /opt/pscyber-collector/rpc-venv/bin/pip install -q --only-binary :all: "impacket==0.13.1" </dev/null >/dev/null 2>&1 || true
+    fi
+    rpc_lib || die "could not install impacket (python3-impacket, or pip in /opt/pscyber-collector/rpc-venv) - the collector needs internet access to the package mirrors once"
+    ok "impacket installed"
+  fi
+else
+  python3 -c 'import winrm' 2>/dev/null || die "pywinrm is missing - update the collector first (Site collectors -> Update)"
+fi
+
+# ------------------------------------------------------------------ test before changing anything else
+if [ "$METHOD" = rpc ]; then
+  say "checking this collector can reach $HOST's RPC endpoint mapper (TCP 135)"
+  timeout 5 bash -c "</dev/tcp/$HOST/135" 2>/dev/null && ok "$HOST:135 answers" \
+    || die "cannot reach $HOST on TCP 135 - on the server enable the firewall rule group 'Remote Event Log Management' for THIS COLLECTOR's address"
+else
+  say "checking this collector can reach $HOST on WinRM (TCP $PORT)"
+  timeout 5 bash -c "</dev/tcp/$HOST/$PORT" 2>/dev/null && ok "$HOST:$PORT answers" \
+    || die "cannot reach $HOST on TCP $PORT - on the server run 'Enable-PSRemoting -Force' and allow TCP $PORT FROM THIS COLLECTOR in its firewall"
+fi
 
 read -r -s -p "  Password for $USER_NAME (typing is hidden): " PW </dev/tty
 echo
@@ -101,10 +141,11 @@ chmod 700 "$WORK"
 trap 'rm -rf "$WORK"' EXIT
 ( umask 077; printf '%s' "$PW" > "$WORK/secret" )
 unset PW
-python3 - "$HOST" "$USER_NAME" "$PORT" "$CHANNELS" "$WORK/conf.json" <<'PY' || exit 1
+python3 - "$HOST" "$USER_NAME" "$PORT" "$CHANNELS" "$WORK/conf.json" "$METHOD" <<'PY' || exit 1
 import json, sys
-host, user, port, chans, out = sys.argv[1:6]
-c = {"host": host, "user": user, "port": int(port), "transport": "ntlm"}
+host, user, port, chans, out, method = sys.argv[1:7]
+c = {"host": host, "user": user, "method": "rpc"} if method == "rpc" else \
+    {"host": host, "user": user, "port": int(port), "transport": "ntlm"}
 if chans.strip():
     c["channels"] = [x.strip() for x in chans.split(",") if x.strip()]
 json.dump(c, open(out, "w"))
@@ -117,8 +158,14 @@ if [ "$rc" != 0 ]; then
   echo
   echo "    The login or the log reading failed - nothing on this collector was changed. Check:"
   echo "      - the password, and that the account exists on $HOST (or in its domain)"
-  echo "      - the account is in the server's local groups 'Event Log Readers' and 'Remote Management Users'"
-  echo "      - WinRM allows it:  winrm get winrm/config/service  (Auth Negotiate = true)"
+  if [ "$METHOD" = rpc ]; then
+    echo "      - the account is in the server's 'Event Log Readers' group (on a domain controller: the domain's)"
+    echo "      - the server's firewall rule group 'Remote Event Log Management' is enabled for this collector"
+    echo "        (TCP 135 alone is not enough - the rule also opens the Event Log service's own RPC port)"
+  else
+    echo "      - the account is in the server's local groups 'Event Log Readers' and 'Remote Management Users'"
+    echo "      - WinRM allows it:  winrm get winrm/config/service  (Auth Negotiate = true)"
+  fi
   exit 1
 fi
 
@@ -131,7 +178,7 @@ ok "$HOST set up (password kept in $DIR/$HOST.secret, root only)"
 
 cat > /etc/systemd/system/pscyber-winlogs.service <<EOF
 [Unit]
-Description=PSCyber collector - pull Windows event logs over WinRM (no agent on the servers)
+Description=PSCyber collector - pull Windows event logs (read-only RPC or WinRM; no agent on the servers)
 After=network-online.target wazuh-agent.service
 [Service]
 Type=oneshot

@@ -52,12 +52,12 @@ fetch() { "${CURL[@]}" "$1" -o "$2" || curl -sf --max-time 60 "$1" -o "$2"; }
 say "fetching the collector software from $PLATFORM"
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
-for f in heartbeat.py responder.py snmp_poller.py snmp_traps.py synthetic.py tunnel.py cloudflare.py winlogs.py logguard.py lockdown.sh VERSION; do
+for f in heartbeat.py responder.py snmp_poller.py snmp_traps.py synthetic.py tunnel.py cloudflare.py winlogs.py binxml.py logguard.py lockdown.sh VERSION; do
   fetch "$PLATFORM/collector/files/$f" "$STAGE/$f" \
     || die "cannot fetch $f (platform unreachable, or its certificate matches neither the one pinned at install nor a trusted CA)"
   [ -s "$STAGE/$f" ] || die "$f came back empty - nothing changed"
 done
-python3 -m py_compile "$STAGE/heartbeat.py" "$STAGE/responder.py" "$STAGE/snmp_poller.py" "$STAGE/snmp_traps.py" "$STAGE/synthetic.py" "$STAGE/tunnel.py" "$STAGE/cloudflare.py" "$STAGE/winlogs.py" "$STAGE/logguard.py" 2>/dev/null \
+python3 -m py_compile "$STAGE/heartbeat.py" "$STAGE/responder.py" "$STAGE/snmp_poller.py" "$STAGE/snmp_traps.py" "$STAGE/synthetic.py" "$STAGE/tunnel.py" "$STAGE/cloudflare.py" "$STAGE/winlogs.py" "$STAGE/binxml.py" "$STAGE/logguard.py" 2>/dev/null \
   || die "the downloaded code does not compile - nothing changed"
 bash -n "$STAGE/lockdown.sh" 2>/dev/null || die "the downloaded lockdown helper does not parse - nothing changed"
 NEW=$(tr -d '[:space:]' < "$STAGE/VERSION")
@@ -243,7 +243,7 @@ fi
 
 # ------------------------------------------------------------------ software
 mkdir -p "$OPT" /var/log/pscyber
-for f in heartbeat.py responder.py snmp_poller.py snmp_traps.py synthetic.py tunnel.py cloudflare.py winlogs.py logguard.py lockdown.sh VERSION; do
+for f in heartbeat.py responder.py snmp_poller.py snmp_traps.py synthetic.py tunnel.py cloudflare.py winlogs.py binxml.py logguard.py lockdown.sh VERSION; do
   install -m 644 "$STAGE/$f" "$OPT/$f.new" && mv -f "$OPT/$f.new" "$OPT/$f" || die "could not install $f"
 done
 

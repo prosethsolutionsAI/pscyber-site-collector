@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """PSCyber Site Collector - Windows event logs WITHOUT an agent on the Windows server (collector 1.12.0+).
 
-Every minute, for each Windows server set up with winlogs.sh, this logs in over WinRM (the same pywinrm the responder
-uses) and reads the event logs' NEW records with Windows' own `wevtutil` - Security, System, PowerShell, Defender,
+Every minute, for each Windows server set up with winlogs.sh, this reads the event logs' NEW records one of two ways:
+  method "rpc" (1.17.0+, READ-ONLY - the recommended one): the Event Log service's own remote protocol, as an account
+    that is only in "Event Log Readers" - no WinRM, nothing runs on the server (RpcServer, binxml.py);
+  method "winrm" (the original): logs in over WinRM (the same pywinrm the responder uses) and runs Windows' own
+    `wevtutil` - Security, System, PowerShell, Defender,
 Sysmon if installed, Task Scheduler - then hands each one to THIS collector's Wazuh agent exactly as a Windows agent
 sends it: an EventChannel message, {"Message": <rendered text>, "Event": <the event's XML>}, on the agent's local
 queue. The manager decodes it with Wazuh's own windows_eventchannel decoder, so every stock Windows rule applies
@@ -183,6 +186,150 @@ class Server:
             pass
 
 
+RPC_VENV = "/opt/pscyber-collector/rpc-venv"   # winlogs.sh puts impacket here when the distribution has no package
+
+
+def _impacket_path() -> None:
+    """impacket from the distribution (python3-impacket) if it is there, else from winlogs.sh's own venv - installed
+    only on a collector that uses the read-only method, so nothing else on the box changes."""
+    try:
+        import impacket  # noqa: F401
+    except ImportError:
+        import glob
+        for p in glob.glob(f"{RPC_VENV}/lib/python3*/site-packages"):
+            if p not in sys.path:
+                sys.path.append(p)
+
+
+def split_account(account: str) -> tuple[str, str]:
+    """'CORP\\svc' -> ('svc', 'CORP'); 'svc@corp.local' -> ('svc', 'corp.local'); 'svc' -> ('svc', '')."""
+    if "\\" in account:
+        dom, user = account.split("\\", 1)
+        return user, dom
+    if "@" in account:
+        user, dom = account.split("@", 1)
+        return user, dom
+    return account, ""
+
+
+class RpcServer:
+    """1.17.0: the READ-ONLY way. The Windows Event Log service's own remote protocol (MS-EVEN6, what Event Viewer uses
+    to open another computer's log), over RPC with packet privacy, as an account that is ONLY in "Event Log Readers".
+    No WinRM, no shell, nothing runs on the server: Windows itself refuses that account everything but reading logs
+    (proven on a Windows Server 2022 DC: shares, services, registry, tasks and clearing a log all access-denied).
+    Firewall: the server's built-in group "Remote Event Log Management", opened to this collector only."""
+
+    BATCH = 200
+    NO_MORE = (0x103, 0x5B4)          # ERROR_NO_MORE_ITEMS, ERROR_TIMEOUT: the query has nothing more right now
+    NOT_FOUND = (15007, 0x3A9F)       # ERROR_EVT_CHANNEL_NOT_FOUND
+
+    def __init__(self, cfg: dict, pw: str):
+        _impacket_path()
+        from impacket.dcerpc.v5 import epm, even6, transport
+        from impacket.dcerpc.v5.rpcrt import RPC_C_AUTHN_LEVEL_PKT_PRIVACY
+        self.even6 = even6
+        user, dom = split_account(cfg["user"])
+        binding = epm.hept_map(cfg["host"], even6.MSRPC_UUID_EVEN6, protocol="ncacn_ip_tcp")
+        t = transport.DCERPCTransportFactory(binding)
+        t.set_credentials(user, pw, dom)
+        t.set_connect_timeout(15)
+        self.dce = t.get_dce_rpc()
+        self.dce.set_auth_level(RPC_C_AUTHN_LEVEL_PKT_PRIVACY)    # signed AND encrypted
+        self.dce.connect()
+        self.dce.bind(even6.MSRPC_UUID_EVEN6)
+
+    @staticmethod
+    def _code(e: Exception) -> int:
+        c = getattr(e, "error_code", None)
+        if c is None:
+            m = re.search(r"code: (0x[0-9a-fA-F]+)", str(e))
+            c = int(m.group(1), 16) if m else -1
+        return c & 0xFFFF if c and c > 0xFFFF and (c >> 16) == 0x8007 else c
+
+    def _query(self, ch: str, xpath: str, newest_first: bool):
+        e6 = self.even6
+        flags = e6.EvtQueryChannelName | (e6.EvtReadNewestToOldest if newest_first else e6.EvtReadOldestToNewest)
+        try:
+            return e6.hEvtRpcRegisterLogQuery(self.dce, ch + "\x00", flags, xpath + "\x00")["Handle"]
+        except Exception as e:  # noqa: BLE001
+            if self._code(e) in self.NOT_FOUND:
+                return None
+            raise RuntimeError(f"{ch}: the Event Log service refused the query ({str(e).splitlines()[0][:160]}) - "
+                               "is the account in 'Event Log Readers'?") from None
+
+    def _next(self, handle, n: int) -> list[str]:
+        """Up to n records of an open query, as XML."""
+        import binxml
+        try:
+            r = self.even6.hEvtRpcQueryNext(self.dce, handle, n, 5000)
+        except Exception as e:  # noqa: BLE001
+            if self._code(e) in self.NO_MORE:
+                return []
+            raise
+        buf = b"".join(r["ResultBuffer"])
+        out = []
+        for o, s in zip(r["EventDataIndices"], r["EventDataSizes"]):
+            o, s = int(o["Data"]), int(s["Data"])
+            try:
+                out.append(binxml.record_xml(buf[o:o + s]))
+            except binxml.BinXmlError as e:
+                out.append("")              # counted by the caller; the cursor still moves past it
+                log(f"    a record could not be read: {e}")
+        return out
+
+    def _close(self, handle) -> None:
+        try:
+            self.even6.hEvtRpcClose(self.dce, handle)
+        except Exception:  # noqa: BLE001 - the server drops it with the connection anyway
+            pass
+
+    def newest(self, ch: str) -> int | None:
+        h = self._query(ch, "*", newest_first=True)
+        if h is None:
+            return None
+        try:
+            got = self._next(h, 1)
+        finally:
+            self._close(h)
+        m = RECORD_RX.search(got[0]) if got else None
+        return int(m.group(1)) if m else 0
+
+    def after(self, ch: str, record: int, limit: int) -> list[tuple[int, str, str]]:
+        q = f"*[System[EventRecordID>{record}]]" if record else f"*[System[TimeCreated[timediff(@SystemTime) <= {FIRST_MS}]]]"
+        h = self._query(ch, q, newest_first=False)
+        if h is None:
+            return []
+        res = []
+        try:
+            while len(res) < limit:
+                got = self._next(h, min(self.BATCH, limit - len(res)))
+                if not got:
+                    break
+                for xml in got:
+                    r = RECORD_RX.search(xml)
+                    if r:
+                        # no rendered Message over this protocol (that needs the publisher's message files, which
+                        # live on the server); the rules read the event's fields, which are all here
+                        res.append((int(r.group(1)), "", xml))
+        finally:
+            self._close(h)
+        return res
+
+    def close(self) -> None:
+        try:
+            self.dce.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def method(cfg: dict) -> str:
+    return "rpc" if cfg.get("method") == "rpc" else "winrm"
+
+
+def connect(cfg: dict, pw: str):
+    return RpcServer(cfg, pw) if method(cfg) == "rpc" else Server(cfg, pw)
+
+
 DATA_RX = re.compile(r"<Data Name='(\w+)'>([^<]*)</Data>")
 EVENTID_RX = re.compile(r"<EventID[^>]*>(\d+)</EventID>")
 
@@ -201,14 +348,18 @@ def own_noise(xml: str, account: str, me: str) -> bool:
     if not m:
         return False
     eid = int(m.group(1))
-    if eid not in (4624, 4634, 4672, 4688, 4689):
+    if eid not in (4624, 4627, 4634, 4672, 4688, 4689, 4776):
         return False
     d = {k: html.unescape(v) for k, v in DATA_RX.findall(xml)}
     acct = bare(account)
     if eid == 4624:
         return bare(d.get("TargetUserName", "")) == acct and d.get("LogonType") == "3" and d.get("IpAddress") == me
-    if eid == 4634:
+    if eid in (4634, 4627):
         return bare(d.get("TargetUserName", "")) == acct and d.get("LogonType") == "3"
+    if eid == 4776:
+        # on a domain controller each pull's NTLM sign-in is also validated there - only a SUCCESS (0x0) is ours;
+        # a failed validation of this account is still sent
+        return bare(d.get("TargetUserName", "")) == acct and (d.get("Status") or "").lower() in ("0x0", "0")
     if eid == 4672:
         return bare(d.get("SubjectUserName", "")) == acct
     proc0 = (d.get("NewProcessName") or "").lower()
@@ -264,8 +415,8 @@ def pull_one(cfg: dict, pw: str, hs: dict, sock) -> str:
         hs["waiting"] = f"{now_iso()} {why}"
         return f"waiting - {why}; the events stay on the server and are read from where it stopped"
     hs.pop("waiting", None)
-    me = my_address(cfg["host"], int(cfg.get("port") or 5985))
-    srv = Server(cfg, pw)
+    me = my_address(cfg["host"], 135 if method(cfg) == "rpc" else int(cfg.get("port") or 5985))
+    srv = connect(cfg, pw)
     sent, too_big, own, problems = 0, 0, 0, []
     paused = False
     try:
@@ -327,7 +478,7 @@ def main() -> int:
         cfg = load_json(sys.argv[2], {})
         with open(sys.argv[3], encoding="utf-8") as fh:
             pw = fh.read().rstrip("\n")
-        srv = Server(cfg, pw)
+        srv = connect(cfg, pw)
         readable, security_ok = 0, None
         try:
             for ch in channels(cfg):
