@@ -404,6 +404,36 @@ def my_address(host: str, port: int) -> str:
         s.close()
 
 
+SERVER_IP_FIELD = "pscyberServerIp"    # -> data.win.eventdata.pscyberServerIp in the SOC (1.17.2+)
+_EVENTDATA_END = re.compile(r"</EventData>")
+_EVENTDATA_EMPTY = re.compile(r"<EventData\s*/>")
+_SYSTEM_END = re.compile(r"</System>")
+
+
+def server_ip(host: str) -> str:
+    """The Windows server's address as this collector reaches it (a configured name is resolved once per pull)."""
+    try:
+        return socket.gethostbyname(host)
+    except OSError:
+        return host
+
+
+def with_server_ip(xml: str, ip: str) -> str:
+    """Windows records the computer NAME in every event, never its own address - so an agentless server could not be
+    found by IP in the SOC (a customer searched 192.168.18.18 and found nothing, 2026-12-17). The collector knows the
+    address it read the event from and adds it as ONE extra, clearly-named data item: <Data Name='pscyberServerIp'>.
+    Everything Windows wrote is left exactly as it was. An event that carries UserData instead of EventData (e.g.
+    1102, the audit log cleared) gets a small EventData of its own right after System."""
+    item = f"<Data Name='{SERVER_IP_FIELD}'>{html.escape(ip, quote=True)}</Data>"
+    if _EVENTDATA_END.search(xml):
+        return _EVENTDATA_END.sub(lambda _m: item + "</EventData>", xml, count=1)
+    if _EVENTDATA_EMPTY.search(xml):
+        return _EVENTDATA_EMPTY.sub(lambda _m: f"<EventData>{item}</EventData>", xml, count=1)
+    if _SYSTEM_END.search(xml):
+        return _SYSTEM_END.sub(lambda _m: f"</System><EventData>{item}</EventData>", xml, count=1)
+    return xml
+
+
 def message(m: str, x: str) -> bytes:
     body = {"Message": m or "", "Event": x}
     raw = json.dumps(body)
@@ -427,6 +457,7 @@ def pull_one(cfg: dict, pw: str, hs: dict, sock) -> str:
         return f"waiting - {why}; the events stay on the server and are read from where it stopped"
     hs.pop("waiting", None)
     me = my_address(cfg["host"], 135 if method(cfg) == "rpc" else int(cfg.get("port") or 5985))
+    ip = server_ip(cfg["host"])
     srv = connect(cfg, pw)
     sent, too_big, own, problems = 0, 0, 0, []
     paused = False
@@ -457,7 +488,7 @@ def pull_one(cfg: dict, pw: str, hs: dict, sock) -> str:
                     if own_noise(xml, cfg["user"], me):
                         own += 1
                         continue
-                    data = message(msg, xml)
+                    data = message(msg, with_server_ip(xml, ip))
                     if len(data) > 65000:
                         too_big += 1
                     else:
